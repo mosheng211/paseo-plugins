@@ -1,0 +1,9 @@
+{
+  "id": "agy-accounts",
+  "name": "Antigravity 账号",
+  "description": "在 Paseo 内切换 agy（Antigravity CLI）的多个账号，并查看每个账号的 Gemini 与 Claude/GPT 额度",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.21.1"
+  }
+}

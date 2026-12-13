@@ -1,0 +1,9 @@
+{
+  "id": "plan-card",
+  "name": "Plan Card",
+  "description": "Renders the assistant's Markdown todo checklist as a live plan card in the session timeline.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}
