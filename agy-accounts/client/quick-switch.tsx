@@ -59,21 +59,21 @@ function Row({
         {account.active ? <Icon name="Check" size={12} color={theme.colors.statusSuccess} /> : null}
       </View>
       <View style={{ flex: 1, gap: 2 }}>
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 13 }}>
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14 }}>
           {name}
         </Text>
-        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
+        <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
           {account.email}
         </Text>
         {account.active && account.usageStatus !== "ok" && account.usageError !== null ? (
-          <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: 10 }}>
+          <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: theme.fontSize?.sm ?? 12 }}>
             {account.usageError}
           </Text>
         ) : null}
       </View>
-      <Text style={{ color: tone, fontSize: 12 }}>{summary}</Text>
+      <Text style={{ color: tone, fontSize: theme.fontSize?.sm ?? 12 }}>{summary}</Text>
       {pending ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>…</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>…</Text>
       ) : null}
     </Pressable>
   );
@@ -104,10 +104,10 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
       <View style={{ paddingHorizontal: 12, paddingTop: 12, paddingBottom: 6, gap: 2 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "600" }}>
           Antigravity 账号
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
           {payload === undefined
             ? "读取中…"
             : payload.available
@@ -128,7 +128,13 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
             />
           ))}
           {accounts.isError ? (
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 11, padding: 10 }}>
+            <Text
+              style={{
+                color: theme.colors.statusDanger,
+                fontSize: theme.fontSize?.sm ?? 12,
+                padding: 10,
+              }}
+            >
               {accounts.error instanceof Error ? accounts.error.message : "读取账号失败。"}
             </Text>
           ) : null}
@@ -154,7 +160,7 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
         }}
       >
         <Icon name="Users" size={13} color={theme.colors.foreground} />
-        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>查看全部额度</Text>
+        <Text style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }}>查看全部额度</Text>
       </Pressable>
     </View>
   );

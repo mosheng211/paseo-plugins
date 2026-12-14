@@ -19,6 +19,7 @@ import {
 import { osPaths } from "./server/paths.js";
 import { resolveProxy } from "./server/proxy.js";
 import { accountsSettings } from "./shared/settings.js";
+import { discover, fetchUsage, usageInputSchema } from "./server/usage-source.js";
 
 interface ActionOutput {
   ok: boolean;
@@ -131,6 +132,17 @@ async function handleAdd(input: RpcInput<typeof addAccountRpc>): Promise<ActionO
 
 export default function contribute(server: PluginServerContext) {
   server.registerSettings(accountsSettings);
+  server.registerUsageSource({
+    id: "agy-accounts",
+    label: "Antigravity 账号",
+    icon: "icon.svg",
+    providers: ["agycli", "antigravity"],
+    input: usageInputSchema,
+    refresh: "automatic",
+    cacheTtlMs: 3_600_000,
+    discover,
+    fetch: fetchUsage,
+  });
   server.handle(listAccountsRpc, handleList);
   server.handle(switchAccountRpc, handleSwitch);
   server.handle(loginCommandRpc, handleLoginCommand);

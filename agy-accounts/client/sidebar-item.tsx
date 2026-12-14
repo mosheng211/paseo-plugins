@@ -22,7 +22,9 @@ export function AccountsSidebarItem({ currentScreen, openScreen, theme }: Plugin
       onPress={() => openScreen({ screenId: "accounts" })}
       trailing={
         summary === "" ? undefined : (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{summary}</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
+            {summary}
+          </Text>
         )
       }
     />

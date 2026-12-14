@@ -78,8 +78,8 @@ export function windowTone(
   colors: { statusSuccess: string; statusWarning: string; statusDanger: string },
 ): string {
   if (window.usedPct === null) return colors.statusWarning;
-  if (window.usedPct >= 85) return colors.statusDanger;
-  if (window.usedPct >= 60) return colors.statusWarning;
+  if (window.usedPct > 90) return colors.statusDanger;
+  if (window.usedPct >= 70) return colors.statusWarning;
   return colors.statusSuccess;
 }
 
@@ -179,5 +179,6 @@ export function primaryText(account: AccountView | null, mode: QuotaDisplay): st
   if (window === null) return "";
   const pct = displayPct(window, mode);
   if (pct === null) return "";
-  return `${mode === "used" ? "已用" : "剩余"} ${pct}%`;
+  const rounded = Math.round(pct);
+  return mode === "used" ? `已使用 ${rounded}%` : `剩余 ${rounded}%`;
 }
