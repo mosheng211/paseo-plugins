@@ -18,6 +18,7 @@ import {
 } from "./server/aswap.js";
 import { osPaths } from "./server/paths.js";
 import { resolveProxy } from "./server/proxy.js";
+import { selectFastestNode, startClashWatcher } from "./server/clash.js";
 import { accountsSettings } from "./shared/settings.js";
 import { discover, fetchUsage, usageInputSchema } from "./server/usage-source.js";
 
@@ -53,6 +54,7 @@ async function handleSwitch(input: RpcInput<typeof switchAccountRpc>): Promise<A
   }
   try {
     const proxy = await resolveProxy();
+    await selectFastestNode({ force: true });
     const message = await switchAccount(binary, input.number, proxy);
     return { ok: true, message, payload: await loadAccounts(false) };
   } catch (error) {
@@ -74,6 +76,7 @@ async function handleLoginCommand(
     return { ok: false, command: null, args: [], message: "未找到 agy 可执行文件。" };
   }
   const proxy = await resolveProxy();
+  await selectFastestNode({ force: true });
   const quoted = agy.replace(/'/g, "''");
   if (paths.platform === "win32") {
     const script = [
@@ -111,6 +114,7 @@ async function handleAdd(input: RpcInput<typeof addAccountRpc>): Promise<ActionO
   }
   try {
     const proxy = await resolveProxy();
+    await selectFastestNode({ force: true });
     const stdout = await runAswap(binary, ["add"], {
       timeoutMs: 120_000,
       env: proxyChildEnv(proxy),
@@ -147,5 +151,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(switchAccountRpc, handleSwitch);
   server.handle(loginCommandRpc, handleLoginCommand);
   server.handle(addAccountRpc, handleAdd);
-  return () => {};
+  const stopClashWatcher = startClashWatcher();
+  return () => {
+    stopClashWatcher();
+  };
 }

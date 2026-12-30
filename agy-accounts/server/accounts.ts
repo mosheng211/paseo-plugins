@@ -4,7 +4,28 @@ import { osPaths, type OsPaths } from "./paths.js";
 import { resolveProxy } from "./proxy.js";
 import { fetchActiveQuota, type QuotaResult } from "./quota.js";
 import { getDirectQuota } from "./direct.js";
+import { selectFastestNode } from "./clash.js";
 import { getSnapshot, saveSnapshot, type SnapshotEntry } from "./snapshots.js";
+
+const QUOTA_ATTEMPT_TIMEOUT_MS = 15_000;
+
+/**
+ * Run `agy usage` on the fastest healthy Clash node. If the first node still fails
+ * (for example it died right after the delay test), switch to the next fastest node
+ * and retry once so a refresh never burns the whole timeout on a bad node.
+ */
+async function fetchActiveQuotaFast(
+  agyBinary: string,
+  proxy: string | null,
+  firstNode: string | null,
+): Promise<QuotaResult> {
+  const first = await fetchActiveQuota(agyBinary, proxy, QUOTA_ATTEMPT_TIMEOUT_MS);
+  if (first.status === "ok" || firstNode === null) return first;
+  const next = await selectFastestNode({ force: true, exclude: [firstNode] });
+  if (next === null || next.node === firstNode) return first;
+  const retry = await fetchActiveQuota(agyBinary, proxy, QUOTA_ATTEMPT_TIMEOUT_MS);
+  return retry.status === "ok" ? retry : first;
+}
 
 const ASWAP_INSTALL_HINT =
   "未找到 aswap。安装 antigravity-swap 后即可在 Paseo 内切换账号：uv tool install antigravity-swap（或从 GitHub Releases 下载 aswap.exe）。";
@@ -53,6 +74,10 @@ export async function loadAccounts(refresh: boolean): Promise<AccountsPayload> {
   const binary = await locateAswap(paths);
   if (binary === null) return emptyPayload(ASWAP_INSTALL_HINT, null);
 
+  // Start Clash node probing while aswap list is still running so the fastest node
+  // is usually already selected by the time we need it.
+  const selectionPromise = refresh ? selectFastestNode().catch(() => null) : Promise.resolve(null);
+
   try {
     const list = await readAswapList(binary);
     const activeNumber =
@@ -67,8 +92,11 @@ export async function loadAccounts(refresh: boolean): Promise<AccountsPayload> {
         return emptyPayload(null, "未找到 agy 可执行文件，无法读取额度。");
       }
       const proxy = await resolveProxy();
+      const selection = await selectionPromise;
       const [activeLive, direct] = await Promise.all([
-        activeAccount === null ? Promise.resolve(null) : fetchActiveQuota(agyBinary, proxy),
+        activeAccount === null
+          ? Promise.resolve(null)
+          : fetchActiveQuotaFast(agyBinary, proxy, selection?.node ?? null),
         getDirectQuota(proxy, Date.now(), true).catch(() => null),
       ]);
       live = activeLive;

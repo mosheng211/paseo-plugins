@@ -156,12 +156,13 @@ function parseAgyUsageText(raw: string): QuotaPool[] | null {
 export async function fetchActiveQuota(
   agyBinary: string,
   proxy: string | null,
+  timeoutMs = 30_000,
 ): Promise<QuotaResult> {
   let stdout: string;
   try {
     const result = await execCommand(agyBinary, ["usage", "--json"], {
       encoding: "utf8",
-      timeout: 45_000,
+      timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       env: proxyChildEnv(proxy),
     });

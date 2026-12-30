@@ -1,7 +1,7 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import {
-  accountDisplayName,
   addAccountRpc,
   listAccountsRpc,
   switchAccountRpc,
@@ -39,6 +39,74 @@ export function useRefreshAccounts() {
   });
 }
 
+export type AutoRefreshEvent =
+  | { kind: "start" }
+  | { kind: "success"; at: Date }
+  | { kind: "error"; message: string };
+
+const autoRefreshListeners = new Set<(event: AutoRefreshEvent) => void>();
+let autoRefreshInFlight = false;
+let manualRefreshInFlight = false;
+let lastAutoRefreshStartedAt = 0;
+
+export function tryStartManualRefresh(): boolean {
+  if (manualRefreshInFlight || autoRefreshInFlight) return false;
+  manualRefreshInFlight = true;
+  return true;
+}
+
+export function finishManualRefresh() {
+  manualRefreshInFlight = false;
+}
+
+function emitAutoRefresh(event: AutoRefreshEvent) {
+  for (const listener of [...autoRefreshListeners]) listener(event);
+}
+
+export function subscribeAutoRefresh(listener: (event: AutoRefreshEvent) => void): () => void {
+  autoRefreshListeners.add(listener);
+  return () => {
+    autoRefreshListeners.delete(listener);
+  };
+}
+
+function autoRefreshErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim() !== "") return error.message;
+  return "刷新失败。";
+}
+
+export function useAutoRefresh(intervalMinutes: number) {
+  const refresh = useRefreshAccounts();
+  const mutationRef = useRef(refresh);
+  mutationRef.current = refresh;
+
+  useEffect(() => {
+    if (intervalMinutes <= 0) return;
+    const intervalMs = intervalMinutes * 60_000;
+    const tick = () => {
+      const now = Date.now();
+      if (autoRefreshInFlight || manualRefreshInFlight) return;
+      if (now - lastAutoRefreshStartedAt < intervalMs * 0.9) return;
+      autoRefreshInFlight = true;
+      lastAutoRefreshStartedAt = now;
+      emitAutoRefresh({ kind: "start" });
+      mutationRef.current
+        .mutateAsync()
+        .then(() => {
+          emitAutoRefresh({ kind: "success", at: new Date() });
+        })
+        .catch((error: unknown) => {
+          emitAutoRefresh({ kind: "error", message: autoRefreshErrorMessage(error) });
+        })
+        .finally(() => {
+          autoRefreshInFlight = false;
+        });
+    };
+    const timer = setInterval(tick, intervalMs);
+    return () => clearInterval(timer);
+  }, [intervalMinutes]);
+}
+
 export function useSwitchAccount() {
   const switchTo = useRpc(switchAccountRpc);
   const queryClient = useQueryClient();
@@ -68,9 +136,7 @@ export function activeAccount(payload: AccountsPayload | undefined): AccountView
 
 export function shortLabel(account: AccountView | null): string {
   if (account === null) return "agy 账号";
-  const name = accountDisplayName(account);
-  if (name.includes("@")) return name.split("@")[0] ?? name;
-  return name;
+  return `账号${account.number}`;
 }
 
 export function windowTone(

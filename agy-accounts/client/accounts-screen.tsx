@@ -12,11 +12,19 @@ import {
   type QuotaWindow,
   type RunningInstanceView,
 } from "../shared/accounts.js";
-import { accountsSettings } from "../shared/settings.js";
+import {
+  accountsSettings,
+  DEFAULT_REFRESH_INTERVAL_MINUTES,
+  formatRefreshInterval,
+} from "../shared/settings.js";
 import {
   activeAccount,
+  finishManualRefresh,
+  subscribeAutoRefresh,
+  tryStartManualRefresh,
   useAccountsQuery,
   useAddAccount,
+  useAutoRefresh,
   useRefreshAccounts,
   useSwitchAccount,
   windowTone,
@@ -570,7 +578,7 @@ function InstanceRow({
   );
 }
 
-export function AccountsScreen({ theme, layout }: PluginScreenProps) {
+export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps) {
   const toast = useToast();
   const paseo = usePaseo();
   const workspaces = useWorkspaces();
@@ -580,6 +588,11 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
   const switcher = useSwitchAccount();
   const addAccount = useAddAccount();
   const settings = useSettings(accountsSettings);
+  const refreshIntervalMinutes =
+    settings.status === "ready"
+      ? (settings.values.refreshIntervalMinutes ?? DEFAULT_REFRESH_INTERVAL_MINUTES)
+      : DEFAULT_REFRESH_INTERVAL_MINUTES;
+  useAutoRefresh(refreshIntervalMinutes);
   const now = useNow();
   const [pendingNumber, setPendingNumber] = useState<number | null>(null);
   const [openingLogin, setOpeningLogin] = useState(false);
@@ -681,7 +694,7 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
   };
 
   const refreshCurrent = async () => {
-    if (refreshing) return;
+    if (!tryStartManualRefresh()) return;
     if (noticeTimer.current !== null) {
       clearTimeout(noticeTimer.current);
       noticeTimer.current = null;
@@ -694,7 +707,8 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
       const remaining = Math.max(0, 650 - (Date.now() - startedAt));
       if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
       if (!mountedRef.current) return;
-      const message = `额度已刷新 · ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
+      const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      const message = `额度已刷新 · ${time}`;
       setRefreshNotice({ kind: "success", message });
       toast.show(message, { variant: "success" });
       scheduleNoticeClear(4000);
@@ -706,9 +720,34 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
       toast.error(detail);
       scheduleNoticeClear(6000);
     } finally {
+      finishManualRefresh();
       if (mountedRef.current) setRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    return subscribeAutoRefresh((event) => {
+      if (!mountedRef.current) return;
+      if (noticeTimer.current !== null) {
+        clearTimeout(noticeTimer.current);
+        noticeTimer.current = null;
+      }
+      if (event.kind === "start") {
+        setRefreshing(true);
+        setRefreshNotice({ kind: "refreshing", message: "正在自动刷新额度…" });
+        return;
+      }
+      setRefreshing(false);
+      if (event.kind === "success") {
+        const time = event.at.toLocaleTimeString("zh-CN", { hour12: false });
+        setRefreshNotice({ kind: "success", message: `已自动刷新 · ${time}` });
+        scheduleNoticeClear(4000);
+      } else {
+        setRefreshNotice({ kind: "error", message: `自动刷新失败：${event.message}` });
+        scheduleNoticeClear(6000);
+      }
+    });
+  }, []);
 
   const runningCount = payload?.runningInstances.length ?? 0;
 
@@ -722,6 +761,18 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
               {runningCount > 0 ? ` · ${runningCount} 个 agy 会话` : ""}
             </Text>
             <Segmented value={mode} onChange={changeMode} styles={styles} />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="打开设置"
+              hitSlop={6}
+              onPress={() => openScreen({ screenId: "settings" })}
+              style={({ pressed }) => [
+                styles.refreshButton,
+                pressed ? styles.refreshButtonPressed : null,
+              ]}
+            >
+              <Icon name="Settings" size={15} color={theme.colors.foregroundMuted} />
+            </Pressable>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={refreshing ? "正在刷新额度" : "刷新当前额度"}
@@ -874,7 +925,11 @@ export function AccountsScreen({ theme, layout }: PluginScreenProps) {
           )}
 
           <Text style={styles.hint}>
-            {mode === "used" ? "显示已使用额度" : "显示剩余额度"} · 数据有缓存，点右上角刷新当前账号
+            {mode === "used" ? "显示已使用额度" : "显示剩余额度"} ·{" "}
+            {refreshIntervalMinutes > 0
+              ? `${formatRefreshInterval(refreshIntervalMinutes)}自动刷新`
+              : "自动刷新已关闭"}{" "}
+            · 可点右上角手动刷新
           </Text>
         </View>
       </ScrollView>

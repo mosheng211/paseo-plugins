@@ -157,7 +157,25 @@ interface CachedAcp {
 }
 
 let cache: CachedAcp | null = null;
+let tokenCache: { accessToken: string; expiresAtMs: number } | null = null;
 const TTL_MS = 5 * 60_000;
+
+/** Unverified JWT payload read: only used to label the account, never to trust it. */
+function emailFromIdToken(token: string | undefined): string | null {
+  if (typeof token !== "string" || token.split(".").length < 3) return null;
+  try {
+    const payload = token.split(".")[1] ?? "";
+    const decoded = Buffer.from(payload.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
+    const parsed: unknown = JSON.parse(decoded);
+    if (typeof parsed === "object" && parsed !== null) {
+      const email = (parsed as { email?: unknown }).email;
+      if (typeof email === "string" && email.includes("@")) return email;
+    }
+  } catch {
+    // Fall back to the userinfo call.
+  }
+  return null;
+}
 
 async function readAcpToken(): Promise<AcpToken | null> {
   try {
@@ -172,7 +190,7 @@ async function readAcpToken(): Promise<AcpToken | null> {
 async function refresh(
   acp: AcpToken,
   proxy: string | null,
-): Promise<{ accessToken: string; expiresIn: number } | null> {
+): Promise<{ accessToken: string; expiresIn: number; email: string | null } | null> {
   const body = new URLSearchParams({
     client_id: acp.client_id,
     client_secret: acp.client_secret,
@@ -184,15 +202,23 @@ async function refresh(
     headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": "agy-accounts" },
     data: body,
     proxy,
-    timeoutMs: 25_000,
+    timeoutMs: 15_000,
   });
   if (response.status !== 200) return null;
   try {
     const parsed = z
-      .object({ access_token: z.string(), expires_in: z.number().optional() })
+      .object({
+        access_token: z.string(),
+        expires_in: z.number().optional(),
+        id_token: z.string().optional(),
+      })
       .safeParse(JSON.parse(response.body));
     if (!parsed.success) return null;
-    return { accessToken: parsed.data.access_token, expiresIn: parsed.data.expires_in ?? 3600 };
+    return {
+      accessToken: parsed.data.access_token,
+      expiresIn: parsed.data.expires_in ?? 3600,
+      email: emailFromIdToken(parsed.data.id_token),
+    };
   } catch {
     return null;
   }
@@ -231,30 +257,43 @@ export async function getDirectQuota(
   const acp = await readAcpToken();
   if (acp === null) return null;
 
-  let accessToken = acp.token ?? "";
-  let expiresAtMs = acp.expiry === undefined ? 0 : Date.parse(acp.expiry);
-  if (accessToken === "" || (Number.isFinite(expiresAtMs) && expiresAtMs <= now + 60_000)) {
-    const renewed = await refresh(acp, proxy);
-    if (renewed === null) return null;
-    accessToken = renewed.accessToken;
-    expiresAtMs = now + renewed.expiresIn * 1000;
+  let accessToken = "";
+  let expiresAtMs = 0;
+  let email = cache?.email ?? null;
+  if (tokenCache !== null && tokenCache.expiresAtMs > now + 60_000) {
+    accessToken = tokenCache.accessToken;
+    expiresAtMs = tokenCache.expiresAtMs;
+  } else {
+    accessToken = acp.token ?? "";
+    expiresAtMs = acp.expiry === undefined ? 0 : Date.parse(acp.expiry);
+    if (accessToken === "" || (Number.isFinite(expiresAtMs) && expiresAtMs <= now + 60_000)) {
+      const renewed = await refresh(acp, proxy);
+      if (renewed === null) return null;
+      accessToken = renewed.accessToken;
+      expiresAtMs = now + renewed.expiresIn * 1000;
+      if (renewed.email !== null) email = renewed.email;
+    }
+    tokenCache = { accessToken, expiresAtMs };
   }
 
-  const email = cache?.email ?? (await fetchEmail(accessToken, proxy));
+  // Ask for the quota and the account label at the same time instead of serially.
+  const [fetchedEmail, response] = await Promise.all([
+    email !== null ? Promise.resolve(email) : fetchEmail(accessToken, proxy),
+    curlRequest({
+      url: QUOTA_URL,
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/cli/1.5.30",
+        accept: "*/*",
+      },
+      data: JSON.stringify({ project: acp.project_id ?? DEFAULT_PROJECT }),
+      proxy,
+      timeoutMs: 15_000,
+    }),
+  ]);
+  email = fetchedEmail;
   if (email === null) return null;
-
-  const response = await curlRequest({
-    url: QUOTA_URL,
-    headers: {
-      authorization: `Bearer ${accessToken}`,
-      "content-type": "application/json",
-      "user-agent": "antigravity/cli/1.5.30",
-      accept: "*/*",
-    },
-    data: JSON.stringify({ project: acp.project_id ?? DEFAULT_PROJECT }),
-    proxy,
-    timeoutMs: 25_000,
-  });
   if (response.status !== 200) {
     cache = { accessToken, expiresAtMs, email, pools: null, checkedAt: now };
     return null;

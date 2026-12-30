@@ -1,25 +1,36 @@
+import { useSettings } from "@getpaseo/plugin/client";
 import type {
   PluginClientContext,
   PluginComposerPillItemProps,
 } from "@getpaseo/plugin/client";
 import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import { AccountsScreen } from "./client/accounts-screen";
+import { SettingsScreen } from "./client/settings-screen";
 import {
   activeAccount,
   primaryText,
   shortLabel,
   useAccountsQuery,
+  useAutoRefresh,
   useQuotaDisplay,
 } from "./client/accounts";
 import { QuickSwitchPopover } from "./client/quick-switch";
 import { AccountsSidebarItem } from "./client/sidebar-item";
+import { accountsSettings, DEFAULT_REFRESH_INTERVAL_MINUTES } from "./shared/settings.js";
 
 function AccountsPill({ openPopover }: PluginComposerPillItemProps) {
   const accounts = useAccountsQuery(false);
   const mode = useQuotaDisplay();
+  const settings = useSettings(accountsSettings);
+  const refreshIntervalMinutes =
+    settings.status === "ready"
+      ? (settings.values.refreshIntervalMinutes ?? DEFAULT_REFRESH_INTERVAL_MINUTES)
+      : DEFAULT_REFRESH_INTERVAL_MINUTES;
+  useAutoRefresh(refreshIntervalMinutes);
   const current = activeAccount(accounts.data);
   const summary = primaryText(current, mode);
-  const label = summary === "" ? "agy 账号" : `${shortLabel(current)} · ${summary}`;
+  const label =
+    summary === "" ? "agy 账号" : `${shortLabel(current)} · ${summary.replace(" ", "")}`;
   return (
     <ComposerPill
       icon="ArrowLeftRight"
@@ -35,6 +46,11 @@ export default function contribute(client: PluginClientContext) {
     id: "accounts",
     title: "Antigravity 账号",
     Component: AccountsScreen,
+  });
+  const stopSettings = client.addScreen({
+    id: "settings",
+    title: "设置",
+    Component: SettingsScreen,
   });
   const stopSidebar = client.addSidebarHeaderItem({
     id: "accounts",
@@ -60,6 +76,7 @@ export default function contribute(client: PluginClientContext) {
     stopPill();
     stopCommand();
     stopSidebar();
+    stopSettings();
     stopScreen();
   };
 }
