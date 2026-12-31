@@ -380,6 +380,16 @@ async function handleAdd(input: RpcInput<typeof addAccountRpc>): Promise<{
       timeoutMs: 120_000,
       env: proxyChildEnv(proxy),
     });
+    if (input.slot !== undefined) {
+      try {
+        await runAswap(binary, ["limit", String(input.slot), "--clear"], {
+          timeoutMs: 20_000,
+          env: proxyChildEnv(proxy),
+        });
+      } catch {
+        // Clearing the quarantine flag is best-effort; the re-login already succeeded.
+      }
+    }
     const saved = firstLine(stdout);
     const restoreFailure =
       input.slot !== undefined

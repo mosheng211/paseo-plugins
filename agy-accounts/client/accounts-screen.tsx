@@ -55,7 +55,8 @@ interface LoginWatch {
 const IDLE_LOGIN_WATCH: LoginWatch = { phase: "idle", message: "", number: null };
 const LOGIN_POLL_MS = 1_000;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
-const LOGIN_SUCCESS_RE = /Successfully authenticated\b|Authentication successful/i;
+const LOGIN_SUCCESS_RE =
+  /Successfully authenticated\b|Authentication successful|Signed in as\s+[^\s]+@[^\s]+/i;
 const LOGIN_INELIGIBLE_RE =
   /Account ineligible:|not eligible for Antigravity|not currently available in your location/i;
 const LOGIN_FAILED_RE =
@@ -68,7 +69,9 @@ const LOCATION_ERROR_RE =
   /UNSUPPORTED_LOCATION|关联国家\/地区|国家\/地区版本|not currently available in your location/i;
 
 function classifyLoginOutput(lines: readonly string[]): LoginSignal {
-  const text = lines.slice(-400).join("\n");
+  const tail = lines.slice(-400);
+  // The terminal hard-wraps output, so also test without line breaks to catch split words.
+  const text = `${tail.join("\n")}\n${tail.join("")}`;
   if (LOGIN_INELIGIBLE_RE.test(text)) return "ineligible";
   if (LOGIN_FAILED_RE.test(text)) return "failed";
   if (LOGIN_SUCCESS_RE.test(text)) return "success";
