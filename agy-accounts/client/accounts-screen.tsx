@@ -1,6 +1,6 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { ExternalLink, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Animated, Easing, Pressable, Text, View } from "react-native";
 import {
@@ -26,6 +26,7 @@ import {
   useAddAccount,
   useAutoRefresh,
   useRefreshAccounts,
+  useRemoveAccount,
   useSwitchAccount,
   windowTone,
   type QuotaDisplay,
@@ -42,6 +43,37 @@ type Theme = PluginScreenProps["theme"];
 type Layout = PluginScreenProps["layout"];
 type ScreenStyles = ReturnType<typeof createStyles>;
 type RefreshNotice = { kind: "refreshing" | "success" | "error"; message: string };
+
+type LoginSignal = "success" | "ineligible" | "failed" | null;
+
+interface LoginWatch {
+  phase: "idle" | "opening" | "waiting" | "saving" | "success" | "error";
+  message: string;
+  number: number | null;
+}
+
+const IDLE_LOGIN_WATCH: LoginWatch = { phase: "idle", message: "", number: null };
+const LOGIN_POLL_MS = 1_000;
+const LOGIN_TIMEOUT_MS = 10 * 60_000;
+const LOGIN_SUCCESS_RE = /Successfully authenticated\b|Authentication successful/i;
+const LOGIN_INELIGIBLE_RE =
+  /Account ineligible:|not eligible for Antigravity|not currently available in your location/i;
+const LOGIN_FAILED_RE =
+  /Authentication failed|Couldn't sign in|failed to authenticate|Sign-in failed|Login failed/i;
+const GOOGLE_COUNTRY_FORM_URL =
+  "https://policies.google.com/country-association-form?source=policies-site";
+const COUNTRY_FIX_STEPS =
+  `当前地区不支持 Antigravity，请到这个地址更换账号地区：${GOOGLE_COUNTRY_FORM_URL} （中国大陆、香港、澳门等不在支持范围；即使账号是 Google AI Pro / Ultra 会员也一样，换 Clash 节点或重复登录都无效）。请用浏览器登录该 Google 账号，改为美国、日本、新加坡等支持地区，理由选「我经常旅行」，约 1 小时后生效，再回来点「重新登录」。`;
+const LOCATION_ERROR_RE =
+  /UNSUPPORTED_LOCATION|关联国家\/地区|国家\/地区版本|not currently available in your location/i;
+
+function classifyLoginOutput(lines: readonly string[]): LoginSignal {
+  const text = lines.slice(-400).join("\n");
+  if (LOGIN_INELIGIBLE_RE.test(text)) return "ineligible";
+  if (LOGIN_FAILED_RE.test(text)) return "failed";
+  if (LOGIN_SUCCESS_RE.test(text)) return "success";
+  return null;
+}
 
 function RefreshGlyph({
   spinning,
@@ -163,6 +195,15 @@ function createStyles(theme: Theme, compact: boolean) {
     },
     refreshStatusText: {
       fontSize: sm,
+      flexShrink: 1,
+    },
+    loginStatusBlock: {
+      gap: 4,
+    },
+    linkLabel: {
+      fontSize: sm,
+      color: theme.colors.accent,
+      textDecorationLine: "underline" as const,
     },
     refreshSuccessDot: {
       width: 7,
@@ -223,6 +264,54 @@ function createStyles(theme: Theme, compact: boolean) {
       backgroundColor: theme.colors.surface2,
     },
     switchLabel: { color: theme.colors.foreground, fontSize: sm, fontWeight: "500" as const },
+    reloginButton: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 4,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 999,
+      backgroundColor: theme.colors.accent,
+    },
+    reloginLabel: {
+      color: theme.colors.accentForeground,
+      fontSize: sm,
+      fontWeight: "500" as const,
+    },
+    deleteButton: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 8,
+    },
+    deleteButtonLabel: {
+      color: theme.colors.foregroundMuted,
+      fontSize: sm,
+    },
+    deleteConfirm: {
+      gap: 8,
+      padding: 10,
+      borderRadius: 10,
+      backgroundColor: theme.colors.surface2,
+    },
+    dangerButton: {
+      flexDirection: "row" as const,
+      alignItems: "center" as const,
+      gap: 5,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.statusDanger,
+      backgroundColor: theme.colors.surface2,
+    },
+    dangerButtonLabel: {
+      color: theme.colors.statusDanger,
+      fontSize: sm,
+      fontWeight: "500" as const,
+    },
     bars: { gap: 4 },
     windowRow: { gap: 3, paddingVertical: 6 },
     windowLabelRow: {
@@ -474,7 +563,12 @@ function AccountCard({
   mode,
   now,
   switching,
+  actionsDisabled,
+  reloginStatus,
+  deleting,
   onSwitch,
+  onRelogin,
+  onDelete,
 }: {
   account: AccountView;
   theme: Theme;
@@ -482,8 +576,14 @@ function AccountCard({
   mode: QuotaDisplay;
   now: number;
   switching: boolean;
+  actionsDisabled: boolean;
+  reloginStatus: LoginWatch | null;
+  deleting: boolean;
   onSwitch: (account: AccountView) => void;
+  onRelogin: (account: AccountView) => void;
+  onDelete: (account: AccountView) => void;
 }) {
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   const name = accountDisplayName(account);
   const rows = windowsOf(account);
   const errorText =
@@ -493,6 +593,12 @@ function AccountCard({
         (account.usageStatus === "expired" ? "登录已过期" : "额度不可用");
   const freshness = formatFreshness(account.checkedAt, now);
   const footerLabel = account.alias !== null && account.alias !== "" ? account.email : `账号 #${account.number}`;
+  const reloginBusy =
+    reloginStatus !== null &&
+    (reloginStatus.phase === "opening" ||
+      reloginStatus.phase === "waiting" ||
+      reloginStatus.phase === "saving");
+  const actionsLocked = actionsDisabled || deleting || reloginBusy;
 
   return (
     <View style={styles.card}>
@@ -505,24 +611,40 @@ function AccountCard({
           <Badge label={account.planLabel} styles={styles} />
         ) : null}
         {account.disabled ? <Badge label="停用" styles={styles} /> : null}
+        {account.quarantined ? <Badge label="需重新登录" styles={styles} /> : null}
         <View style={styles.headerSpacer} />
         {account.active ? (
           <View style={styles.statusRow}>
             <View style={styles.statusDot} />
             <Text style={styles.statusLabel}>当前</Text>
           </View>
-        ) : (
+        ) : null}
+        {account.quarantined ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`重新登录 ${name}`}
+            disabled={actionsLocked}
+            onPress={() => onRelogin(account)}
+            style={[styles.reloginButton, actionsLocked ? { opacity: 0.5 } : null]}
+          >
+            <Icon name="LogIn" size={11} color={theme.colors.accentForeground} />
+            <Text style={styles.reloginLabel}>{reloginBusy ? "登录中" : "重新登录"}</Text>
+          </Pressable>
+        ) : !account.active ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`切换到 ${name}`}
-            disabled={switching || account.disabled}
+            disabled={switching || actionsDisabled || account.disabled}
             onPress={() => onSwitch(account)}
-            style={[styles.switchButton, switching ? { opacity: 0.5 } : null]}
+            style={[
+              styles.switchButton,
+              switching || actionsDisabled || account.disabled ? { opacity: 0.5 } : null,
+            ]}
           >
             <Icon name="ArrowLeftRight" size={11} color={theme.colors.foreground} />
             <Text style={styles.switchLabel}>{switching ? "切换中" : "切换"}</Text>
           </Pressable>
-        )}
+        ) : null}
       </View>
 
       {rows.length > 0 ? (
@@ -544,6 +666,82 @@ function AccountCard({
       ) : null}
 
       {errorText !== null ? <Text style={styles.error}>{errorText}</Text> : null}
+      {account.quarantined ? (
+        <Text style={styles.error}>
+          aswap 已隔离此账号（{account.quarantineReason ?? "登录校验未通过"}）。点右上角「重新登录」重新授权；也可以删除此账号后重新添加。
+        </Text>
+      ) : null}
+      {reloginStatus !== null && reloginStatus.phase !== "idle" ? (
+        <View style={styles.loginStatusBlock}>
+          <View style={styles.refreshStatusRow}>
+            {reloginBusy ? (
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+            ) : (
+              <Icon
+                name={reloginStatus.phase === "success" ? "Check" : "AlertCircle"}
+                size={14}
+                color={
+                  reloginStatus.phase === "success"
+                    ? theme.colors.statusSuccess
+                    : theme.colors.statusDanger
+                }
+              />
+            )}
+            <Text
+              style={[
+                styles.refreshStatusText,
+                reloginStatus.phase === "error"
+                  ? { color: theme.colors.statusDanger }
+                  : reloginStatus.phase === "success"
+                    ? { color: theme.colors.statusSuccess }
+                    : { color: theme.colors.foregroundMuted },
+              ]}
+            >
+              {reloginStatus.message}
+            </Text>
+          </View>
+          {reloginStatus.phase === "error" && LOCATION_ERROR_RE.test(reloginStatus.message) ? (
+            <ExternalLink
+              href={GOOGLE_COUNTRY_FORM_URL}
+              accessibilityLabel="打开 Google 国家或地区变更表"
+              onError={() => undefined}
+            >
+              <Text style={styles.linkLabel}>打开 Google 更换账号地区</Text>
+            </ExternalLink>
+          ) : null}
+        </View>
+      ) : null}
+
+      {confirmingDelete ? (
+        <View style={styles.deleteConfirm}>
+          <Text style={styles.error}>
+            确定删除账号 #{account.number}？只会从 aswap 移除，不会注销当前 agy 登录。
+          </Text>
+          <View style={styles.buttonRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`确认删除账号 #${account.number}`}
+              disabled={deleting}
+              onPress={() => {
+                setConfirmingDelete(false);
+                onDelete(account);
+              }}
+              style={[styles.dangerButton, deleting ? { opacity: 0.5 } : null]}
+            >
+              <Text style={styles.dangerButtonLabel}>{deleting ? "删除中…" : "确认删除"}</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="取消删除"
+              disabled={deleting}
+              onPress={() => setConfirmingDelete(false)}
+              style={styles.secondaryButton}
+            >
+              <Text style={styles.secondaryButtonLabel}>取消</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
 
       <View style={styles.footerRow}>
         <Text style={styles.footer} numberOfLines={1}>
@@ -554,6 +752,16 @@ function AccountCard({
             {freshness}
           </Text>
         ) : null}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`删除账号 #${account.number}`}
+          disabled={actionsLocked}
+          onPress={() => setConfirmingDelete(true)}
+          style={[styles.deleteButton, actionsLocked ? { opacity: 0.4 } : null]}
+        >
+          <Icon name="Trash2" size={12} color={theme.colors.foregroundMuted} />
+          <Text style={styles.deleteButtonLabel}>删除</Text>
+        </Pressable>
       </View>
     </View>
   );
@@ -587,6 +795,7 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
   const refresh = useRefreshAccounts();
   const switcher = useSwitchAccount();
   const addAccount = useAddAccount();
+  const removeAccount = useRemoveAccount();
   const settings = useSettings(accountsSettings);
   const refreshIntervalMinutes =
     settings.status === "ready"
@@ -594,18 +803,27 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
       : DEFAULT_REFRESH_INTERVAL_MINUTES;
   useAutoRefresh(refreshIntervalMinutes);
   const now = useNow();
-  const [pendingNumber, setPendingNumber] = useState<number | null>(null);
   const [openingLogin, setOpeningLogin] = useState(false);
+  const [loginWatch, setLoginWatch] = useState<LoginWatch>(IDLE_LOGIN_WATCH);
+  const loginBusy =
+    loginWatch.phase === "opening" || loginWatch.phase === "waiting" || loginWatch.phase === "saving";
+  const addLoginWatch = loginWatch.number === null ? loginWatch : IDLE_LOGIN_WATCH;
+  const addLoginBusy = addLoginWatch.phase !== "idle" && loginBusy;
   const [showAdd, setShowAdd] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNotice, setRefreshNotice] = useState<RefreshNotice | null>(null);
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loginTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loginRun = useRef(0);
+  const loginNodeRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loginRun.current += 1;
+      if (loginTimer.current !== null) clearTimeout(loginTimer.current);
       if (noticeTimer.current !== null) clearTimeout(noticeTimer.current);
     };
   }, []);
@@ -630,58 +848,215 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
   const current = activeAccount(payload);
 
   const onSwitch = (account: AccountView) => {
-    setPendingNumber(account.number);
-    switcher.mutate(account.number, {
-      onSuccess: (result) => {
-        if (result.ok) {
-          toast.show(result.message, { variant: "success" });
-          toast.show("运行中的会话仍用原账号，新会话使用新账号。", { variant: "info" });
-        } else {
-          toast.error(result.message);
-        }
-      },
-      onError: (error) => toast.error(error instanceof Error ? error.message : "切换账号失败。"),
-      onSettled: () => setPendingNumber(null),
+    void switcher.switchTo(account.number).then((result) => {
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        toast.show(result.message, { variant: "success" });
+        toast.show("运行中的会话仍用原账号，新会话使用新账号。", { variant: "info" });
+      } else {
+        toast.error(result.message);
+      }
     });
   };
 
-  const openLogin = async () => {
-    const workspaceRef = workspaces[0];
-    if (workspaceRef === undefined) {
-      toast.error("请先打开一个工作区，再登录新账号。");
+  const stopLoginWatch = () => {
+    loginRun.current += 1;
+    if (loginTimer.current !== null) {
+      clearTimeout(loginTimer.current);
+      loginTimer.current = null;
+    }
+  };
+
+  const finishLogin = async (
+    run: number,
+    signal: Exclude<LoginSignal, null>,
+    target: AccountView | null,
+    restoreActive: number | null,
+  ) => {
+    if (!mountedRef.current || loginRun.current !== run) return;
+    const targetNumber = target?.number ?? null;
+    if (signal === "failed") {
+      const message = target === null
+        ? "Google 授权未完成，请查看登录终端后重试。"
+        : `账号 #${target.number} 的 Google 授权未完成，请查看登录终端后重试。`;
+      setLoginWatch({ phase: "error", message, number: targetNumber });
+      toast.error(message);
       return;
     }
-    setOpeningLogin(true);
+    if (signal === "ineligible") {
+      const node = loginNodeRef.current;
+      const nodeNote = node === null ? "插件已自动选择 Clash 节点" : `插件已自动选择 Clash 节点「${node}」`;
+      const advice = `${nodeNote}，但换节点不会改变结果：${COUNTRY_FIX_STEPS}`;
+      const message = target === null
+        ? `Google 授权已完成，但 Antigravity 服务端判定该账号所在地区不可用（UNSUPPORTED_LOCATION），登录未保存。${advice}`
+        : `Google 授权已完成，但 Antigravity 服务端判定账号 #${target.number}（${target.email}）所在地区不可用（UNSUPPORTED_LOCATION），登录未保存，账号 #${target.number} 仍保持隔离。${advice}`;
+      setLoginWatch({ phase: "error", message, number: targetNumber });
+      toast.error(message);
+      return;
+    }
+    setLoginWatch({
+      phase: "saving",
+      message: target === null ? "授权成功，正在保存账号…" : `授权成功，正在保存账号 #${target.number}…`,
+      number: targetNumber,
+    });
     try {
-      const info = await loginCommand({});
-      if (!info.ok || info.command === null) {
-        toast.error(info.message ?? "未找到 agy，无法登录。");
+      const result = await addAccount.mutateAsync(
+        target === null
+          ? {}
+          : { slot: target.number, expectedEmail: target.email, restoreActive },
+      );
+      if (!mountedRef.current || loginRun.current !== run) return;
+      if (!result.ok) {
+        setLoginWatch({ phase: "error", message: result.message, number: targetNumber });
+        toast.error(result.message);
         return;
       }
-      await paseo.workspaces.ref(workspaceRef).terminals.create({
-        name: "agy 登录",
+      if (target !== null) {
+        const message = `账号 #${target.number} 已重新登录并保存。`;
+        setLoginWatch({ phase: "success", message, number: targetNumber });
+        toast.show(message, { variant: "success" });
+        if (result.message.includes("未能恢复")) {
+          toast.show(result.message, { variant: "warning" });
+        }
+        return;
+      }
+      setLoginWatch({ phase: "success", message: result.message, number: null });
+      toast.show(result.message, { variant: "success" });
+      toast.show("账号已保存到 aswap。", { variant: "info" });
+    } catch (error) {
+      if (!mountedRef.current || loginRun.current !== run) return;
+      const message = error instanceof Error && error.message.trim() !== "" ? error.message : "保存账号失败。";
+      setLoginWatch({ phase: "error", message, number: targetNumber });
+      toast.error(message);
+    }
+  };
+
+  const openLogin = async (target: AccountView | null = null) => {
+    const workspaceRef = workspaces[0];
+    if (workspaceRef === undefined) {
+      toast.error("请先打开一个工作区，再登录账号。");
+      return;
+    }
+    stopLoginWatch();
+    loginNodeRef.current = null;
+    const run = loginRun.current;
+    const targetNumber = target?.number ?? null;
+    const restoreActive = target === null ? null : (payload?.activeNumber ?? null);
+    setOpeningLogin(true);
+    setLoginWatch({
+      phase: "opening",
+      message: target === null ? "正在打开 agy 登录…" : `正在打开账号 #${target.number} 的重新登录…`,
+      number: targetNumber,
+    });
+    try {
+      const info = await loginCommand({});
+      if (!mountedRef.current || loginRun.current !== run) return;
+      if (!info.ok || info.command === null) {
+        const message = info.message ?? "未找到 agy，无法登录。";
+        setLoginWatch({ phase: "error", message, number: targetNumber });
+        toast.error(message);
+        return;
+      }
+      loginNodeRef.current = info.node;
+      const nodeHint =
+        info.node === null ? "" : `已自动选择 Clash 节点「${info.node}」。`;
+      const terminal = await paseo.workspaces.ref(workspaceRef).terminals.create({
+        name: target === null ? "agy 登录" : `agy 重新登录 #${target.number}`,
         command: info.command,
         args: info.args,
       });
-      toast.show("已在终端打开 agy 登录，授权完成后点「保存当前登录」。", { variant: "info" });
+      if (!mountedRef.current || loginRun.current !== run) return;
+      setLoginWatch({
+        phase: "waiting",
+        message:
+          target === null
+            ? `${nodeHint}等待浏览器完成 Google 授权，完成后会自动保存账号…`
+            : `${nodeHint}请在浏览器登录 ${target.email}，完成后会自动保存并恢复当前账号…`,
+        number: targetNumber,
+      });
+      toast.show(
+        `${nodeHint}${target === null ? "已打开 agy 登录终端，授权完成后会自动保存账号。" : `已打开账号 #${target.number} 的登录终端，授权完成后会自动保存。`}`,
+        { variant: "info" },
+      );
+      const startedAt = Date.now();
+      const poll = async (): Promise<void> => {
+        if (!mountedRef.current || loginRun.current !== run) return;
+        let signal: LoginSignal = null;
+        try {
+          const capture = await terminal.capture({ stripAnsi: true });
+          if (!mountedRef.current || loginRun.current !== run) return;
+          signal = classifyLoginOutput(capture.lines);
+        } catch {
+          // The terminal buffer can be briefly unavailable while the process starts.
+        }
+        if (!mountedRef.current || loginRun.current !== run) return;
+        if (signal !== null) {
+          await finishLogin(run, signal, target, restoreActive);
+          return;
+        }
+        if (Date.now() - startedAt >= LOGIN_TIMEOUT_MS) {
+          const message = target === null
+            ? "等待登录超时，请确认授权完成后点「保存当前登录」。"
+            : `等待账号 #${target.number} 登录超时，请查看登录终端后重试。`;
+          setLoginWatch({ phase: "error", message, number: targetNumber });
+          toast.error(message);
+          return;
+        }
+        loginTimer.current = setTimeout(() => {
+          loginTimer.current = null;
+          void poll();
+        }, LOGIN_POLL_MS);
+      };
+      void poll();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "无法打开登录终端。");
+      if (!mountedRef.current || loginRun.current !== run) return;
+      const message = error instanceof Error ? error.message : "无法打开登录终端。";
+      setLoginWatch({ phase: "error", message, number: targetNumber });
+      toast.error(message);
     } finally {
-      setOpeningLogin(false);
+      if (mountedRef.current && loginRun.current === run) setOpeningLogin(false);
     }
   };
 
   const saveAccount = () => {
-    addAccount.mutate(undefined, {
+    stopLoginWatch();
+    setLoginWatch(IDLE_LOGIN_WATCH);
+    addAccount.mutate(
+      {},
+      {
+        onSuccess: (result) => {
+          if (result.ok) {
+            toast.show(result.message, { variant: "success" });
+            toast.show("新账号已加入 aswap。", { variant: "info" });
+          } else {
+            toast.error(result.message);
+          }
+        },
+        onError: (error) => toast.error(error instanceof Error ? error.message : "保存账号失败。"),
+      },
+    );
+  };
+
+  const onRelogin = (account: AccountView) => {
+    void openLogin(account);
+  };
+
+  const onDelete = (account: AccountView) => {
+    removeAccount.mutate(account.number, {
       onSuccess: (result) => {
+        if (!mountedRef.current) return;
         if (result.ok) {
+          if (loginWatch.number === account.number) setLoginWatch(IDLE_LOGIN_WATCH);
           toast.show(result.message, { variant: "success" });
-          toast.show("新账号已加入 aswap。", { variant: "info" });
         } else {
           toast.error(result.message);
         }
       },
-      onError: (error) => toast.error(error instanceof Error ? error.message : "保存账号失败。"),
+      onError: (error) => {
+        if (mountedRef.current) {
+          toast.error(error instanceof Error ? error.message : "删除账号失败。");
+        }
+      },
     });
   };
 
@@ -797,6 +1172,18 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
             </Pressable>
           </View>
 
+          {switcher.isPending ? (
+            <View style={styles.refreshStatusRow} accessibilityLiveRegion="polite">
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+              <Text
+                style={[styles.refreshStatusText, { color: theme.colors.foregroundMuted }]}
+                numberOfLines={2}
+              >
+                {switcher.job.stage || `正在切换到账号${switcher.job.number ?? ""}…`}
+              </Text>
+            </View>
+          ) : null}
+
           {refreshNotice !== null ? (
             <View style={styles.refreshStatusRow} accessibilityLiveRegion="polite">
               {refreshNotice.kind === "refreshing" ? (
@@ -848,8 +1235,13 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
               styles={styles}
               mode={mode}
               now={now}
-              switching={pendingNumber === account.number}
+              switching={switcher.pendingNumber === account.number}
+              actionsDisabled={switcher.isPending || loginBusy || removeAccount.isPending}
+              reloginStatus={loginWatch.number === account.number ? loginWatch : null}
+              deleting={removeAccount.isPending && removeAccount.variables === account.number}
               onSwitch={onSwitch}
+              onRelogin={onRelogin}
+              onDelete={onDelete}
             />
           ))}
 
@@ -881,33 +1273,89 @@ export function AccountsScreen({ theme, layout, openScreen }: PluginScreenProps)
                 </Pressable>
               </View>
               <Text style={styles.notice}>
-                先在终端完成 Google 授权，再把当前 agy 登录保存到 aswap。
+                点击「登录新账号」在终端完成 Google 授权，完成后会自动保存到 aswap；也可手动点「保存当前登录」。
               </Text>
+              {addLoginWatch.phase !== "idle" ? (
+                <View style={styles.loginStatusBlock}>
+                  <View style={styles.refreshStatusRow}>
+                    {addLoginWatch.phase === "opening" ||
+                    addLoginWatch.phase === "waiting" ||
+                    addLoginWatch.phase === "saving" ? (
+                      <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+                    ) : (
+                      <Icon
+                        name={addLoginWatch.phase === "success" ? "Check" : "AlertCircle"}
+                        size={14}
+                        color={
+                          addLoginWatch.phase === "success"
+                            ? theme.colors.statusSuccess
+                            : theme.colors.statusDanger
+                        }
+                      />
+                    )}
+                    <Text
+                      style={[
+                        styles.refreshStatusText,
+                        addLoginWatch.phase === "error"
+                          ? { color: theme.colors.statusDanger }
+                          : addLoginWatch.phase === "success"
+                            ? { color: theme.colors.statusSuccess }
+                            : { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {addLoginWatch.message}
+                    </Text>
+                  </View>
+                  {addLoginWatch.phase === "error" && LOCATION_ERROR_RE.test(addLoginWatch.message) ? (
+                    <ExternalLink
+                      href={GOOGLE_COUNTRY_FORM_URL}
+                      accessibilityLabel="打开 Google 国家或地区变更表"
+                      onError={() => undefined}
+                    >
+                      <Text style={styles.linkLabel}>打开 Google 更换账号地区</Text>
+                    </ExternalLink>
+                  ) : null}
+                </View>
+              ) : null}
               <View style={styles.buttonRow}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="登录新的 Google 账号"
-                  disabled={openingLogin}
+                  disabled={addLoginBusy || removeAccount.isPending}
                   onPress={() => {
                     void openLogin();
                   }}
-                  style={[styles.primaryButton, openingLogin ? { opacity: 0.5 } : null]}
+                  style={[
+                    styles.primaryButton,
+                    addLoginBusy || removeAccount.isPending ? { opacity: 0.5 } : null,
+                  ]}
                 >
                   <Icon name="LogIn" size={12} color={theme.colors.accentForeground} />
                   <Text style={styles.primaryButtonLabel}>
-                    {openingLogin ? "打开中…" : "登录新账号"}
+                    {addLoginWatch.phase === "opening"
+                      ? "打开中…"
+                      : addLoginWatch.phase === "waiting"
+                        ? "等待授权…"
+                        : addLoginWatch.phase === "saving"
+                          ? "保存中…"
+                          : "登录新账号"}
                   </Text>
                 </Pressable>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="保存当前 agy 登录"
-                  disabled={addAccount.isPending}
+                  disabled={addAccount.isPending || loginBusy}
                   onPress={saveAccount}
-                  style={[styles.secondaryButton, addAccount.isPending ? { opacity: 0.5 } : null]}
+                  style={[
+                    styles.secondaryButton,
+                    addAccount.isPending || loginBusy ? { opacity: 0.5 } : null,
+                  ]}
                 >
                   <Icon name="Save" size={12} color={theme.colors.foreground} />
                   <Text style={styles.secondaryButtonLabel}>
-                    {addAccount.isPending ? "保存中…" : "保存当前登录"}
+                    {addAccount.isPending || loginWatch.phase === "saving"
+                      ? "保存中…"
+                      : "保存当前登录"}
                   </Text>
                 </Pressable>
               </View>

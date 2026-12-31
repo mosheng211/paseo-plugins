@@ -8,6 +8,8 @@ const rawAccountSchema = z.object({
   alias: z.string().nullish(),
   active: z.boolean().optional(),
   disabled: z.boolean().optional(),
+  quarantined: z.boolean().optional(),
+  quarantineReason: z.string().nullish(),
 });
 
 const rawInstanceSchema = z.object({
@@ -126,8 +128,11 @@ export async function switchAccount(
   binary: string,
   number: number,
   proxy: string | null,
+  options: { force?: boolean } = {},
 ): Promise<string> {
-  const stdout = await runAswap(binary, ["switch", String(number)], {
+  const args = ["switch", String(number)];
+  if (options.force === true) args.push("--force");
+  const stdout = await runAswap(binary, args, {
     timeoutMs: 120_000,
     env: proxyChildEnv(proxy),
   });

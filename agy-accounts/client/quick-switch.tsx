@@ -16,12 +16,14 @@ function Row({
   theme,
   mode,
   pending,
+  disabled,
   onSwitch,
 }: {
   account: AccountView;
   theme: PluginPopoverProps["theme"];
   mode: "used" | "remaining";
   pending: boolean;
+  disabled: boolean;
   onSwitch: (account: AccountView) => void;
 }) {
   const name = accountDisplayName(account);
@@ -32,8 +34,14 @@ function Row({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={account.active ? `${name}（当前）` : `切换到 ${name}`}
-      disabled={account.active || pending}
+      accessibilityLabel={
+        account.quarantined
+          ? `重新登录 ${name}（打开账号页）`
+          : account.active
+            ? `${name}（当前）`
+            : `切换到 ${name}`
+      }
+      disabled={account.active || disabled}
       onPress={() => onSwitch(account)}
       style={{
         flexDirection: "row",
@@ -43,6 +51,7 @@ function Row({
         paddingHorizontal: 10,
         borderRadius: 8,
         backgroundColor: account.active ? theme.colors.surface2 : "transparent",
+        opacity: disabled && !pending ? 0.5 : 1,
       }}
     >
       <View
@@ -65,7 +74,11 @@ function Row({
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
           {account.email}
         </Text>
-        {account.active && account.usageStatus !== "ok" && account.usageError !== null ? (
+        {account.quarantined ? (
+          <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: theme.fontSize?.sm ?? 12 }}>
+            需重新登录 · 点击前往账号页
+          </Text>
+        ) : account.active && account.usageStatus !== "ok" && account.usageError !== null ? (
           <Text numberOfLines={1} style={{ color: theme.colors.statusWarning, fontSize: theme.fontSize?.sm ?? 12 }}>
             {account.usageError}
           </Text>
@@ -86,16 +99,18 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
   const mode = useQuotaDisplay();
 
   const onSwitch = (account: AccountView) => {
-    switcher.mutate(account.number, {
-      onSuccess: (result) => {
-        if (result.ok) {
-          toast.show(result.message, { variant: "success" });
-          close();
-        } else {
-          toast.error(result.message);
-        }
-      },
-      onError: (error) => toast.error(error instanceof Error ? error.message : "切换账号失败。"),
+    if (account.quarantined) {
+      close();
+      openScreen({ screenId: "accounts" });
+      return;
+    }
+    void switcher.switchTo(account.number).then((result) => {
+      if (result.ok) {
+        toast.show(result.message, { variant: "success" });
+        close();
+      } else {
+        toast.error(result.message);
+      }
     });
   };
 
@@ -114,6 +129,14 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
               ? "点选账号即可切换 agy 的默认登录。"
               : payload.installHint ?? "未找到 aswap。"}
         </Text>
+        {switcher.isPending ? (
+          <Text
+            numberOfLines={2}
+            style={{ color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}
+          >
+            {switcher.job.stage || `正在切换到账号${switcher.job.number ?? ""}…`}
+          </Text>
+        ) : null}
       </View>
       <View style={{ flex: 1, minHeight: 0 }}>
         <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 8 }}>
@@ -123,7 +146,8 @@ export function QuickSwitchPopover({ theme, openScreen, close }: PluginPopoverPr
               account={account}
               theme={theme}
               mode={mode}
-              pending={switcher.isPending && switcher.variables === account.number}
+              pending={switcher.pendingNumber === account.number}
+              disabled={switcher.isPending}
               onSwitch={onSwitch}
             />
           ))}

@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 
 /**
  * Fastest-node selection for Clash (same controller API and defaults as agy-proxy).
@@ -18,6 +19,7 @@ const DEFAULT_TEST_URLS = [
 ];
 const DEFAULT_TEST_TIMEOUT_MS = 3_000;
 const DEFAULT_CACHE_MS = 45_000;
+const BLOCKED_TTL_MS = 6 * 60 * 60 * 1000;
 export const WATCH_INTERVAL_MS = 20_000;
 
 export interface ClashEndpoint {
@@ -149,8 +151,9 @@ async function testNodeDelay(
   timeout: number,
 ): Promise<number | null> {
   const delays = await Promise.all(testUrls.map((url) => api.testDelay(nodeName, url, timeout)));
-  if (delays.some((delay) => delay === null)) return null;
   const values = delays.filter((delay): delay is number => delay !== null);
+  // Some Google endpoints intermittently return 504 through an otherwise healthy node;
+  // treat the node as usable when at least one probe succeeds.
   return values.length === 0 ? null : Math.max(...values);
 }
 
@@ -183,19 +186,78 @@ interface CachedSelection {
 let cached: CachedSelection | null = null;
 let inFlight: Promise<ClashSelection | null> | null = null;
 
-async function runSelection(
-  options: ClashOptions,
-  force: boolean,
-): Promise<ClashSelection | null> {
-  if (
-    !force &&
-    cached !== null &&
-    cached.groupName === options.groupName &&
-    Date.now() - cached.at < DEFAULT_CACHE_MS &&
-    !options.exclude.includes(cached.node)
-  ) {
-    return { node: cached.node, delay: 0, switched: false, from: cached.node };
+let blockedNodes: Record<string, number> = {};
+let blockedLoaded = false;
+let blockedWriteQueue: Promise<void> = Promise.resolve();
+
+function clashStatePath(): string {
+  const base =
+    process.platform === "win32"
+      ? (process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"))
+      : (process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"));
+  return join(base, "agy-accounts", "clash-state.json");
+}
+
+async function loadBlocked(): Promise<void> {
+  if (blockedLoaded) return;
+  blockedLoaded = true;
+  try {
+    const raw = await readFile(clashStatePath(), "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return;
+    const blocked = (parsed as { blocked?: unknown }).blocked;
+    if (typeof blocked !== "object" || blocked === null) return;
+    const now = Date.now();
+    const next: Record<string, number> = {};
+    for (const [node, until] of Object.entries(blocked as Record<string, unknown>)) {
+      if (typeof until === "number" && until > now) next[node] = until;
+    }
+    blockedNodes = next;
+  } catch {
+    // First run or an unreadable state file: no blocked nodes.
   }
+}
+
+function persistBlocked(): Promise<void> {
+  const payload = JSON.stringify({ version: 1, blocked: blockedNodes }, null, 2);
+  blockedWriteQueue = blockedWriteQueue
+    .then(async () => {
+      const file = clashStatePath();
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, `${payload}\n`, "utf8");
+    })
+    .catch(() => undefined);
+  return blockedWriteQueue;
+}
+
+function isBlocked(node: string): boolean {
+  const until = blockedNodes[node];
+  return until !== undefined && until > Date.now();
+}
+
+/**
+ * Remember a node that failed Antigravity's location eligibility check so neither the
+ * background watcher nor a switch retry picks it again until the block expires.
+ */
+export async function markNodeBlocked(node: string, ttlMs = BLOCKED_TTL_MS): Promise<void> {
+  await loadBlocked();
+  blockedNodes[node] = Date.now() + ttlMs;
+  if (cached !== null && cached.node === node) cached = null;
+  await persistBlocked();
+}
+
+export async function listBlockedNodes(): Promise<string[]> {
+  await loadBlocked();
+  return Object.keys(blockedNodes).filter((node) => isBlocked(node));
+}
+
+interface PreparedProbe {
+  api: ReturnType<typeof createApi>;
+  group: { type?: string; now?: string; all?: string[] };
+  list: string[];
+}
+
+async function prepareProbe(options: ClashOptions): Promise<PreparedProbe | null> {
   const endpoint = await loadClashEndpoint();
   const api = createApi(endpoint);
   const proxies = await api.getProxies();
@@ -204,20 +266,29 @@ async function runSelection(
 
   const explicit = options.candidates.length > 0;
   const all = explicit ? options.candidates : (group.all ?? []);
-  const list = all.filter(
+  const base = all.filter(
     (node) =>
       node !== "DIRECT" &&
       node !== "REJECT" &&
       node !== options.groupName &&
-      !options.exclude.includes(node) &&
-      (!explicit || all.includes(node)),
+      !options.exclude.includes(node),
   );
-  if (list.length === 0) return null;
+  const unblocked = base.filter((node) => !isBlocked(node));
+  const list = unblocked.length > 0 ? unblocked : base;
+  return { api, group, list };
+}
 
+async function probeNodes(
+  api: ReturnType<typeof createApi>,
+  options: ClashOptions,
+  list: string[],
+  waitForAll: boolean,
+): Promise<{ name: string; delay: number }[]> {
+  const alive: { name: string; delay: number }[] = [];
+  if (list.length === 0) return alive;
   // Don't wait for slow/dead nodes: once the first healthy node reports, give the
   // other probes a short grace window to report, then decide. A node still silent
   // after the grace window is slower than the best we already have anyway.
-  const alive: { name: string; delay: number }[] = [];
   await new Promise<void>((resolve) => {
     let finished = 0;
     let done = false;
@@ -235,13 +306,35 @@ async function runSelection(
         finished++;
         if (delay !== null) {
           alive.push({ name: node, delay });
-          if (graceTimer === null) graceTimer = setTimeout(finish, 300);
+          if (!waitForAll && graceTimer === null) graceTimer = setTimeout(finish, 300);
         }
         if (finished === list.length) finish();
       });
     }
   });
   alive.sort((a, b) => a.delay - b.delay);
+  return alive;
+}
+
+async function runSelection(
+  options: ClashOptions,
+  force: boolean,
+): Promise<ClashSelection | null> {
+  await loadBlocked();
+  if (
+    !force &&
+    cached !== null &&
+    cached.groupName === options.groupName &&
+    Date.now() - cached.at < DEFAULT_CACHE_MS &&
+    !options.exclude.includes(cached.node) &&
+    !isBlocked(cached.node)
+  ) {
+    return { node: cached.node, delay: 0, switched: false, from: cached.node };
+  }
+  const prepared = await prepareProbe(options);
+  if (prepared === null || prepared.list.length === 0) return null;
+  const { api, group, list } = prepared;
+  const alive = await probeNodes(api, options, list, false);
   if (alive.length === 0) return null;
 
   const from = group.now ?? null;
@@ -257,6 +350,41 @@ async function runSelection(
   }
   cached = { at: Date.now(), groupName: options.groupName, node: best.name };
   return { node: best.name, delay: best.delay, switched, from };
+}
+
+export interface ClashRanking {
+  groupName: string;
+  current: string | null;
+  nodes: { name: string; delay: number }[];
+}
+
+/**
+ * Probe every candidate node once and return them sorted by delay. Used by the account
+ * switch job so it can try each node in order without re-measuring on every retry.
+ */
+export async function rankClashNodes(
+  overrides: Partial<ClashOptions> = {},
+): Promise<ClashRanking | null> {
+  const options: ClashOptions = { ...clashOptions(), ...overrides };
+  await loadBlocked();
+  const prepared = await prepareProbe(options);
+  if (prepared === null) return null;
+  const { api, group, list } = prepared;
+  const nodes = await probeNodes(api, options, list, true);
+  return { groupName: options.groupName, current: group.now ?? null, nodes };
+}
+
+export async function selectClashNode(nodeName: string): Promise<boolean> {
+  try {
+    const options = clashOptions();
+    const endpoint = await loadClashEndpoint();
+    const api = createApi(endpoint);
+    await api.select(options.groupName, nodeName);
+    cached = { at: Date.now(), groupName: options.groupName, node: nodeName };
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -279,15 +407,25 @@ export async function selectFastestNode(
   }
 }
 
+let watcherPaused: (() => boolean) | null = null;
+
+export function setClashWatcherPaused(predicate: (() => boolean) | null): void {
+  watcherPaused = predicate;
+}
+
 /** Keep the fastest Clash node selected in the background (like agy-proxy's watcher). */
 export function startClashWatcher(): () => void {
   const tick = (): void => {
+    if (watcherPaused?.() === true) return;
     void selectFastestNode({ force: true });
   };
   const timer = setInterval(tick, WATCH_INTERVAL_MS);
   timer.unref?.();
   tick();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    watcherPaused = null;
+  };
 }
 
 export function resetClashSelectionCache(): void {

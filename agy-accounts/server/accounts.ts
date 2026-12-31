@@ -56,7 +56,10 @@ function mapInstances(
 }
 
 function viewFromSnapshot(
-  base: Pick<AccountView, "number" | "email" | "alias" | "active" | "disabled">,
+  base: Pick<
+    AccountView,
+    "number" | "email" | "alias" | "active" | "disabled" | "quarantined" | "quarantineReason"
+  >,
   snapshot: SnapshotEntry,
 ): AccountView {
   return {
@@ -124,6 +127,8 @@ export async function loadAccounts(refresh: boolean): Promise<AccountsPayload> {
           alias: account.alias ?? null,
           active: account.number === activeNumber,
           disabled: account.disabled === true,
+          quarantined: account.quarantined === true,
+          quarantineReason: account.quarantineReason ?? null,
         };
         if (refresh && account.number === activeNumber && live !== null) {
           if (live.status === "error") {

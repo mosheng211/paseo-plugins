@@ -1,14 +1,17 @@
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   addAccountRpc,
   listAccountsRpc,
+  removeAccountRpc,
   switchAccountRpc,
+  switchStatusRpc,
   worstUsedPct,
   type AccountView,
   type AccountsPayload,
   type QuotaWindow,
+  type SwitchStatus,
 } from "../shared/accounts.js";
 import { accountsSettings } from "../shared/settings.js";
 
@@ -107,22 +110,171 @@ export function useAutoRefresh(intervalMinutes: number) {
   }, [intervalMinutes]);
 }
 
+export interface SwitchJobView {
+  status: "idle" | "running" | "success" | "error";
+  number: number | null;
+  stage: string;
+  message: string;
+}
+
+const IDLE_SWITCH_JOB: SwitchJobView = { status: "idle", number: null, stage: "", message: "" };
+const SWITCH_POLL_MS = 800;
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function switchErrorMessage(error: unknown): string {
+  return error instanceof Error && error.message.trim() !== "" ? error.message : "切换账号失败。";
+}
+
 export function useSwitchAccount() {
-  const switchTo = useRpc(switchAccountRpc);
+  const startSwitch = useRpc(switchAccountRpc);
+  const readStatus = useRpc(switchStatusRpc);
+  const list = useRpc(listAccountsRpc);
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (number: number) => switchTo({ number }),
-    onSuccess: (result) => {
-      queryClient.setQueryData(QUERY_KEY, result.payload);
-    },
-  });
+  const [job, setJob] = useState<SwitchJobView>(IDLE_SWITCH_JOB);
+  const mountedRef = useRef(true);
+  const runRef = useRef(0);
+
+  async function follow(run: number, number: number, initialStage: string): Promise<SwitchJobView | null> {
+    let failures = 0;
+    let status: SwitchStatus;
+    for (;;) {
+      if (!mountedRef.current || runRef.current !== run) return null;
+      try {
+        status = await readStatus({});
+        failures = 0;
+      } catch (error) {
+        failures++;
+        if (failures >= 5) throw error;
+        await wait(SWITCH_POLL_MS);
+        continue;
+      }
+      if (!mountedRef.current || runRef.current !== run) return null;
+      if (status.status !== "running") break;
+      setJob({
+        status: "running",
+        number: status.number ?? number,
+        stage: status.stage || initialStage,
+        message: status.message,
+      });
+      await wait(SWITCH_POLL_MS);
+    }
+    const finalJob: SwitchJobView = {
+      status: status.status === "success" ? "success" : "error",
+      number: status.number ?? number,
+      stage: status.stage,
+      message: status.message,
+    };
+    if (finalJob.status === "success") {
+      try {
+        const payload = await list({});
+        if (!mountedRef.current || runRef.current !== run) return null;
+        queryClient.setQueryData(QUERY_KEY, payload);
+      } catch {
+        // The switch succeeded; a stale list only delays the active badge update.
+      }
+      if (!mountedRef.current || runRef.current !== run) return null;
+    }
+    setJob(finalJob);
+    return finalJob;
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const run = ++runRef.current;
+    void (async () => {
+      try {
+        const status = await readStatus({});
+        if (
+          !mountedRef.current ||
+          runRef.current !== run ||
+          status.status !== "running" ||
+          status.number === null
+        ) {
+          return;
+        }
+        setJob({
+          status: "running",
+          number: status.number,
+          stage: status.stage,
+          message: status.message,
+        });
+        await follow(run, status.number, status.stage || "正在切换账号…");
+      } catch {
+        // No active switch could be read; the screen still works without resuming.
+      }
+    })();
+    return () => {
+      mountedRef.current = false;
+      runRef.current++;
+    };
+  }, []);
+
+  const switchTo = async (number: number): Promise<{ ok: boolean; message: string }> => {
+    const run = ++runRef.current;
+    setJob({ status: "running", number, stage: "正在启动切换…", message: "" });
+    try {
+      const started = await startSwitch({ number });
+      if (!mountedRef.current || runRef.current !== run) {
+        return { ok: false, message: "切换仍在后台进行，请稍后在插件页查看结果。" };
+      }
+      if (!started.ok || !started.started) {
+        const message = started.message.trim() === "" ? "切换账号失败。" : started.message;
+        setJob(started.ok ? IDLE_SWITCH_JOB : { status: "error", number, stage: "", message });
+        return { ok: false, message };
+      }
+      const finalJob = await follow(run, number, started.message);
+      if (finalJob === null) {
+        return { ok: false, message: "切换仍在后台进行，请稍后在插件页查看结果。" };
+      }
+      if (finalJob.status === "success") {
+        return {
+          ok: true,
+          message: finalJob.message.trim() === "" ? `已切换到账号 ${number}。` : finalJob.message,
+        };
+      }
+      return { ok: false, message: finalJob.message.trim() === "" ? "切换账号失败。" : finalJob.message };
+    } catch (error) {
+      const message = switchErrorMessage(error);
+      if (mountedRef.current && runRef.current === run) {
+        setJob({ status: "error", number, stage: "", message });
+      }
+      return { ok: false, message };
+    }
+  };
+
+  return {
+    switchTo,
+    job,
+    isPending: job.status === "running",
+    pendingNumber: job.status === "running" ? job.number : null,
+  };
+}
+
+export interface AddAccountInput {
+  slot?: number;
+  expectedEmail?: string;
+  restoreActive?: number | null;
 }
 
 export function useAddAccount() {
   const add = useRpc(addAccountRpc);
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => add({}),
+    mutationFn: (input: AddAccountInput) => add(input),
+    onSuccess: (result) => {
+      queryClient.setQueryData(QUERY_KEY, result.payload);
+    },
+  });
+}
+
+export function useRemoveAccount() {
+  const remove = useRpc(removeAccountRpc);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (number: number) => remove({ number }),
     onSuccess: (result) => {
       queryClient.setQueryData(QUERY_KEY, result.payload);
     },

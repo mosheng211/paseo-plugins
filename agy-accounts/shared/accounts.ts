@@ -22,6 +22,8 @@ export const accountSchema = z.object({
   alias: z.string().nullable(),
   active: z.boolean(),
   disabled: z.boolean(),
+  quarantined: z.boolean(),
+  quarantineReason: z.string().nullable(),
   usageStatus: z.enum(["ok", "expired", "no-token", "error", "unknown"]),
   usageError: z.string().nullable(),
   planLabel: z.string().nullable(),
@@ -65,9 +67,25 @@ export const switchAccountRpc = defineRpc({
   input: z.object({ number: z.number().int().positive() }),
   output: z.object({
     ok: z.boolean(),
+    started: z.boolean(),
     message: z.string(),
-    payload: accountsPayloadSchema,
   }),
+});
+
+export const switchStatusSchema = z.object({
+  status: z.enum(["idle", "running", "success", "error"]),
+  number: z.number().int().positive().nullable(),
+  stage: z.string(),
+  message: z.string(),
+  updatedAt: z.string().nullable(),
+});
+
+export type SwitchStatus = z.infer<typeof switchStatusSchema>;
+
+export const switchStatusRpc = defineRpc({
+  name: "agy.accounts.switch-status",
+  input: z.object({}),
+  output: switchStatusSchema,
 });
 
 export const loginCommandRpc = defineRpc({
@@ -78,12 +96,27 @@ export const loginCommandRpc = defineRpc({
     command: z.string().nullable(),
     args: z.array(z.string()),
     message: z.string().nullable(),
+    node: z.string().nullable(),
   }),
 });
 
 export const addAccountRpc = defineRpc({
   name: "agy.accounts.add",
-  input: z.object({}),
+  input: z.object({
+    slot: z.number().int().positive().optional(),
+    expectedEmail: z.string().optional(),
+    restoreActive: z.number().int().positive().nullable().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    message: z.string(),
+    payload: accountsPayloadSchema,
+  }),
+});
+
+export const removeAccountRpc = defineRpc({
+  name: "agy.accounts.remove",
+  input: z.object({ number: z.number().int().positive() }),
   output: z.object({
     ok: z.boolean(),
     message: z.string(),
